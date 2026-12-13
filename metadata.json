@@ -1,0 +1,6 @@
+{
+  "name": "PO Management System",
+  "description": "Enterprise Buyer-Vendor Purchase Order Management System for centralized purchasing, vendor confirmations, dispatches, goods receipts, and invoice verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,34 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    function isVerified() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function userProfile() {
+      return firestore.get(/databases/ai-studio-96c2b833-c80d-44cd-8e66-8fc0b2339254/documents/users/$(request.auth.uid)).data;
+    }
+
+    // Dispatch and invoice attachments scoped by companyId and vendorId
+    match /companies/{companyId}/vendors/{vendorId}/{docCategory}/{fileName} {
+      allow read: if isVerified() && (
+        request.auth.token.email == 'sspatil_b23@tx.vjti.ac.in' ||
+        (userProfile().status == 'active' && userProfile().role in ['super_admin', 'buyer'] && userProfile().companyId == companyId) ||
+        (userProfile().status == 'active' && userProfile().role == 'vendor' && userProfile().companyId == companyId && userProfile().vendorId == vendorId)
+      );
+      allow write: if isVerified() &&
+        docCategory in ['dispatches', 'invoices'] &&
+        request.resource.size < 15 * 1024 * 1024 &&
+        (
+          request.auth.token.email == 'sspatil_b23@tx.vjti.ac.in' ||
+          (userProfile().status == 'active' && userProfile().role in ['super_admin', 'buyer'] && userProfile().companyId == companyId) ||
+          (userProfile().status == 'active' && userProfile().role == 'vendor' && userProfile().companyId == companyId && userProfile().vendorId == vendorId)
+        );
+    }
+  }
+}

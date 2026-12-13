@@ -1,0 +1,1236 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // GLOBAL PRIMITIVES & IDENTITY HELPERS
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function userDocPath(uid) {
+      return /databases/$(database)/documents/users/$(uid);
+    }
+
+    function hasUserDoc() {
+      return isVerified() && exists(userDocPath(request.auth.uid));
+    }
+
+    function caller() {
+      return get(userDocPath(request.auth.uid)).data;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerified() && request.auth.token.email == 'sspatil_b23@tx.vjti.ac.in';
+    }
+
+    function isActiveUser() {
+      return hasUserDoc() && caller().status == 'active';
+    }
+
+    function isSuperAdmin() {
+      return isBootstrapAdmin() || (isActiveUser() && caller().role == 'super_admin');
+    }
+
+    function isBuyer() {
+      return isActiveUser() && caller().role == 'buyer';
+    }
+
+    function isVendor() {
+      return isActiveUser() && caller().role == 'vendor';
+    }
+
+    function isBuyerOrAdmin() {
+      return isSuperAdmin() || isBuyer();
+    }
+
+    function buyerCompanyMatch(companyId) {
+      return isSuperAdmin() || (isBuyer() && caller().companyId == companyId);
+    }
+
+    function buyerPlantMatch(companyId, plantId) {
+      return isSuperAdmin() || (
+        isBuyer() &&
+        caller().companyId == companyId &&
+        (caller().plantIds.size() == 0 || plantId in caller().plantIds)
+      );
+    }
+
+    function vendorMatch(companyId, vendorId) {
+      return isVendor() && caller().companyId == companyId && caller().vendorId == vendorId;
+    }
+
+    function canReadVendorScopedRecord(companyId, vendorId) {
+      return buyerCompanyMatch(companyId) || vendorMatch(companyId, vendorId);
+    }
+
+    function hasAuditTimestampsOnCreate(data) {
+      return data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.createdAt == request.time &&
+        data.updatedAt == request.time &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdBy == request.auth.uid &&
+        isStr(data.updatedBy, 1, 128) &&
+        data.updatedBy == request.auth.uid;
+    }
+
+    function hasAuditTimestampsOnUpdate(data, prev) {
+      return data.createdAt == prev.createdAt &&
+        data.createdBy == prev.createdBy &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time &&
+        isStr(data.updatedBy, 1, 128) &&
+        data.updatedBy == request.auth.uid;
+    }
+
+    function isBoundedStringList(arr, maxItems, maxItemLen) {
+      return arr is list &&
+        arr.size() <= maxItems &&
+        (arr.size() == 0 || (arr[0] is string && arr[0].size() <= maxItemLen));
+    }
+
+    // =========================================================================
+    // ENTITY VALIDATION BLUEPRINTS
+    // =========================================================================
+    function isValidUser(data) {
+      return data.keys().hasAll([
+          'uid', 'email', 'displayName', 'role', 'status',
+          'companyId', 'vendorId', 'plantIds', 'permissions',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'role', 'status',
+          'companyId', 'vendorId', 'plantIds', 'permissions',
+          'phone', 'department', 'inviteId',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.uid) &&
+        isStr(data.email, 3, 200) &&
+        isStr(data.displayName, 1, 120) &&
+        data.role in ['super_admin', 'buyer', 'vendor', 'pending'] &&
+        data.status in ['active', 'inactive', 'pending'] &&
+        isStr(data.companyId, 0, 128) &&
+        isStr(data.vendorId, 0, 128) &&
+        isBoundedStringList(data.plantIds, 50, 128) &&
+        isBoundedStringList(data.permissions, 30, 64) &&
+        (!('phone' in data) || isStr(data.phone, 0, 40)) &&
+        (!('department' in data) || isStr(data.department, 0, 100)) &&
+        (!('inviteId' in data) || isStr(data.inviteId, 0, 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isStr(data.createdBy, 1, 128) &&
+        isStr(data.updatedBy, 1, 128);
+    }
+
+    function isValidUserInvite(data) {
+      return data.keys().hasAll([
+          'id', 'email', 'displayName', 'role', 'companyId', 'vendorId',
+          'plantIds', 'permissions', 'status',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'email', 'displayName', 'role', 'companyId', 'vendorId',
+          'plantIds', 'permissions', 'autoActivate', 'status', 'claimedBy',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isStr(data.email, 3, 200) &&
+        isStr(data.displayName, 1, 120) &&
+        data.role in ['super_admin', 'buyer', 'vendor'] &&
+        isStr(data.companyId, 0, 128) &&
+        isStr(data.vendorId, 0, 128) &&
+        isBoundedStringList(data.plantIds, 50, 128) &&
+        isBoundedStringList(data.permissions, 30, 64) &&
+        (!('autoActivate' in data) || data.autoActivate is bool) &&
+        data.status in ['pending', 'claimed', 'revoked'] &&
+        (!('claimedBy' in data) || isStr(data.claimedBy, 0, 128)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        isStr(data.createdBy, 1, 128) &&
+        isStr(data.updatedBy, 1, 128);
+    }
+
+    function isValidCompany(data) {
+      return data.keys().hasAll(['id', 'code', 'name', 'currency', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy']) &&
+        data.keys().hasOnly([
+          'id', 'code', 'name', 'taxId', 'currency', 'address', 'city', 'country',
+          'contactEmail', 'contactPhone', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isStr(data.code, 2, 32) &&
+        isStr(data.name, 2, 160) &&
+        isStr(data.currency, 3, 8) &&
+        data.status in ['active', 'inactive'] &&
+        (!('taxId' in data) || isStr(data.taxId, 0, 64)) &&
+        (!('address' in data) || isStr(data.address, 0, 300)) &&
+        (!('city' in data) || isStr(data.city, 0, 100)) &&
+        (!('country' in data) || isStr(data.country, 0, 100)) &&
+        (!('contactEmail' in data) || isStr(data.contactEmail, 0, 200)) &&
+        (!('contactPhone' in data) || isStr(data.contactPhone, 0, 40)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidVendor(data) {
+      return data.keys().hasAll(['id', 'companyId', 'vendorCode', 'name', 'email', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy']) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'vendorCode', 'name', 'supplyingPlant', 'email', 'phone',
+          'contactPerson', 'address', 'city', 'country', 'gstVatNumber', 'paymentTerms',
+          'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.companyId) &&
+        isStr(data.vendorCode, 2, 40) &&
+        isStr(data.name, 2, 160) &&
+        isStr(data.email, 3, 200) &&
+        data.status in ['active', 'pending_approval', 'inactive'] &&
+        (!('supplyingPlant' in data) || isStr(data.supplyingPlant, 0, 120)) &&
+        (!('phone' in data) || isStr(data.phone, 0, 40)) &&
+        (!('contactPerson' in data) || isStr(data.contactPerson, 0, 120)) &&
+        (!('address' in data) || isStr(data.address, 0, 300)) &&
+        (!('city' in data) || isStr(data.city, 0, 100)) &&
+        (!('country' in data) || isStr(data.country, 0, 100)) &&
+        (!('gstVatNumber' in data) || isStr(data.gstVatNumber, 0, 64)) &&
+        (!('paymentTerms' in data) || isStr(data.paymentTerms, 0, 80)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPlant(data) {
+      return data.keys().hasAll(['id', 'companyId', 'plantCode', 'name', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy']) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'plantCode', 'name', 'location', 'address', 'city', 'country',
+          'managerName', 'contactEmail', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.companyId) &&
+        isStr(data.plantCode, 2, 40) &&
+        isStr(data.name, 2, 160) &&
+        data.status in ['active', 'inactive'] &&
+        (!('location' in data) || isStr(data.location, 0, 160)) &&
+        (!('address' in data) || isStr(data.address, 0, 300)) &&
+        (!('city' in data) || isStr(data.city, 0, 100)) &&
+        (!('country' in data) || isStr(data.country, 0, 100)) &&
+        (!('managerName' in data) || isStr(data.managerName, 0, 120)) &&
+        (!('contactEmail' in data) || isStr(data.contactEmail, 0, 200)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMaterial(data) {
+      return data.keys().hasAll(['id', 'companyId', 'materialCode', 'shortText', 'materialGroup', 'uom', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy']) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'materialCode', 'eanUpc', 'shortText', 'sp', 'size', 'pattern',
+          'materialGroup', 'uom', 'standardUnitPrice', 'currency', 'status',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.companyId) &&
+        isStr(data.materialCode, 1, 64) &&
+        isStr(data.shortText, 1, 200) &&
+        isStr(data.materialGroup, 1, 80) &&
+        isStr(data.uom, 1, 20) &&
+        data.status in ['active', 'inactive'] &&
+        (!('eanUpc' in data) || isStr(data.eanUpc, 0, 64)) &&
+        (!('sp' in data) || isStr(data.sp, 0, 64)) &&
+        (!('size' in data) || isStr(data.size, 0, 64)) &&
+        (!('pattern' in data) || isStr(data.pattern, 0, 80)) &&
+        (!('standardUnitPrice' in data) || (data.standardUnitPrice is number && data.standardUnitPrice >= 0)) &&
+        (!('currency' in data) || isStr(data.currency, 0, 8)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPurchaseOrder(data) {
+      return data.keys().hasAll([
+          'id', 'companyId', 'buyerCompanyName', 'plantId', 'plantCode', 'plantName',
+          'vendorId', 'vendorCode', 'vendorName', 'poNumber', 'poCreationDate', 'expectedDeliveryDate',
+          'currency', 'poStatus', 'vendorConfirmationStatus', 'deliveryStatus',
+          'totalOrderedQty', 'totalDispatchedQty', 'totalReceivedQty', 'totalAmount',
+          'itemCount', 'completionVerified', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'buyerCompanyName', 'plantId', 'plantCode', 'plantName',
+          'deliveryPlantId', 'deliveryPlant',
+          'vendorId', 'vendorCode', 'vendorName', 'supplyingPlant', 'poNumber',
+          'poCreationDate', 'poApprovalDate', 'expectedDeliveryDate', 'month', 'weekNumber',
+          'materialGroup', 'currency', 'paymentTerms', 'buyerRemarks', 'cancellationReason',
+          'poStatus', 'vendorConfirmationStatus', 'deliveryStatus',
+          'totalOrderedQty', 'totalDispatchedQty', 'totalReceivedQty', 'totalAmount',
+          'itemCount', 'completionVerified', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.companyId) &&
+        isStr(data.buyerCompanyName, 1, 160) &&
+        isValidId(data.plantId) &&
+        isStr(data.plantCode, 1, 40) &&
+        isStr(data.plantName, 1, 160) &&
+        (!('deliveryPlantId' in data) || isStr(data.deliveryPlantId, 0, 128)) &&
+        (!('deliveryPlant' in data) || isStr(data.deliveryPlant, 0, 160)) &&
+        isValidId(data.vendorId) &&
+        isStr(data.vendorCode, 1, 40) &&
+        isStr(data.vendorName, 1, 160) &&
+        isStr(data.poNumber, 2, 64) &&
+        isStr(data.poCreationDate, 4, 32) &&
+        isStr(data.expectedDeliveryDate, 4, 32) &&
+        isStr(data.currency, 3, 8) &&
+        data.poStatus in ['Draft', 'Issued', 'Confirmed', 'In Progress', 'Completed', 'Cancelled'] &&
+        data.vendorConfirmationStatus in ['Pending confirmation', 'Accepted', 'Rejected', 'Amendment requested', 'Buyer review required'] &&
+        data.deliveryStatus in ['Not dispatched', 'Partially dispatched', 'Fully dispatched', 'In transit', 'Partially received', 'Fully received', 'Completed', 'Overdue', 'Cancelled'] &&
+        data.totalOrderedQty is number && data.totalOrderedQty >= 0 &&
+        data.totalDispatchedQty is number && data.totalDispatchedQty >= 0 &&
+        data.totalReceivedQty is number && data.totalReceivedQty >= 0 &&
+        data.totalAmount is number && data.totalAmount >= 0 &&
+        data.itemCount is number && data.itemCount >= 1 &&
+        data.completionVerified is bool &&
+        (!('supplyingPlant' in data) || isStr(data.supplyingPlant, 0, 120)) &&
+        (!('poApprovalDate' in data) || isStr(data.poApprovalDate, 0, 32)) &&
+        (!('month' in data) || isStr(data.month, 0, 32)) &&
+        (!('weekNumber' in data) || (data.weekNumber is number && data.weekNumber >= 1 && data.weekNumber <= 53)) &&
+        (!('materialGroup' in data) || isStr(data.materialGroup, 0, 80)) &&
+        (!('paymentTerms' in data) || isStr(data.paymentTerms, 0, 80)) &&
+        (!('buyerRemarks' in data) || isStr(data.buyerRemarks, 0, 1000)) &&
+        (!('cancellationReason' in data) || isStr(data.cancellationReason, 0, 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPoItem(data) {
+      return data.keys().hasAll([
+          'id', 'poId', 'poNumber', 'companyId', 'plantId', 'vendorId',
+          'lineNumber', 'materialCode', 'shortText', 'orderedQty', 'dispatchedQty',
+          'receivedQty', 'pendingDispatchQty', 'pendingReceiptQty', 'uom',
+          'unitPrice', 'lineAmount', 'deliveryStatus', 'buyerAdjustmentQty',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'poId', 'poNumber', 'companyId', 'plantId', 'vendorId',
+          'lineNumber', 'eanUpc', 'materialId', 'materialCode', 'shortText',
+          'sp', 'size', 'pattern', 'materialGroup', 'orderedQty', 'dispatchedQty',
+          'receivedQty', 'pendingDispatchQty', 'pendingReceiptQty', 'uom',
+          'unitPrice', 'lineAmount', 'expectedDeliveryDate', 'buyerRemarks',
+          'deliveryStatus', 'buyerAdjustmentQty', 'buyerAdjustmentReason',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.poId) &&
+        isStr(data.poNumber, 2, 64) &&
+        isValidId(data.companyId) &&
+        isValidId(data.plantId) &&
+        isValidId(data.vendorId) &&
+        data.lineNumber is number && data.lineNumber >= 1 &&
+        isStr(data.materialCode, 1, 64) &&
+        isStr(data.shortText, 1, 200) &&
+        data.orderedQty is number && data.orderedQty > 0 &&
+        data.dispatchedQty is number && data.dispatchedQty >= 0 &&
+        data.receivedQty is number && data.receivedQty >= 0 &&
+        data.buyerAdjustmentQty is number && data.buyerAdjustmentQty >= 0 &&
+        data.dispatchedQty <= data.orderedQty + data.buyerAdjustmentQty &&
+        data.receivedQty <= data.dispatchedQty + data.buyerAdjustmentQty &&
+        data.pendingDispatchQty is number &&
+        data.pendingReceiptQty is number &&
+        isStr(data.uom, 1, 20) &&
+        data.unitPrice is number && data.unitPrice >= 0 &&
+        data.lineAmount is number && data.lineAmount >= 0 &&
+        data.deliveryStatus in ['Not dispatched', 'Partially dispatched', 'Fully dispatched', 'In transit', 'Partially received', 'Fully received', 'Completed', 'Overdue', 'Cancelled'] &&
+        (!('eanUpc' in data) || isStr(data.eanUpc, 0, 64)) &&
+        (!('materialId' in data) || isStr(data.materialId, 0, 128)) &&
+        (!('sp' in data) || isStr(data.sp, 0, 64)) &&
+        (!('size' in data) || isStr(data.size, 0, 64)) &&
+        (!('pattern' in data) || isStr(data.pattern, 0, 80)) &&
+        (!('materialGroup' in data) || isStr(data.materialGroup, 0, 80)) &&
+        (!('expectedDeliveryDate' in data) || isStr(data.expectedDeliveryDate, 0, 32)) &&
+        (!('buyerRemarks' in data) || isStr(data.buyerRemarks, 0, 500)) &&
+        (!('buyerAdjustmentReason' in data) || isStr(data.buyerAdjustmentReason, 0, 300)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPoConfirmation(data) {
+      return data.keys().hasAll(['id', 'poId', 'poNumber', 'companyId', 'vendorId', 'action', 'actorUid', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy']) &&
+        data.keys().hasOnly([
+          'id', 'poId', 'poNumber', 'companyId', 'vendorId', 'action', 'remarks',
+          'confirmedDeliveryDate', 'actorUid', 'actorName', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.poId) &&
+        isStr(data.poNumber, 2, 64) &&
+        isValidId(data.companyId) &&
+        isValidId(data.vendorId) &&
+        data.action in ['Pending confirmation', 'Accepted', 'Rejected', 'Amendment requested', 'Buyer review required'] &&
+        isStr(data.actorUid, 1, 128) &&
+        (!('remarks' in data) || isStr(data.remarks, 0, 1000)) &&
+        (!('confirmedDeliveryDate' in data) || isStr(data.confirmedDeliveryDate, 0, 32)) &&
+        (!('actorName' in data) || isStr(data.actorName, 0, 120)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAmendmentRequest(data) {
+      return data.keys().hasAll(['id', 'poId', 'poNumber', 'companyId', 'vendorId', 'requestType', 'requestedValue', 'reason', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy']) &&
+        data.keys().hasOnly([
+          'id', 'poId', 'poNumber', 'poItemId', 'companyId', 'vendorId', 'requestType',
+          'currentValue', 'requestedValue', 'reason', 'status', 'buyerDecisionRemarks',
+          'reviewedBy', 'reviewedAt', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.poId) &&
+        isStr(data.poNumber, 2, 64) &&
+        isValidId(data.companyId) &&
+        isValidId(data.vendorId) &&
+        data.requestType in ['Quantity', 'Delivery Date', 'Price', 'Specification', 'Cancellation'] &&
+        isStr(data.requestedValue, 1, 200) &&
+        isStr(data.reason, 1, 1000) &&
+        data.status in ['Pending', 'Approved', 'Rejected'] &&
+        (!('poItemId' in data) || isStr(data.poItemId, 0, 128)) &&
+        (!('currentValue' in data) || isStr(data.currentValue, 0, 200)) &&
+        (!('buyerDecisionRemarks' in data) || isStr(data.buyerDecisionRemarks, 0, 1000)) &&
+        (!('reviewedBy' in data) || isStr(data.reviewedBy, 0, 128)) &&
+        (!('reviewedAt' in data) || isStr(data.reviewedAt, 0, 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDeliverySchedule(data) {
+      return data.keys().hasAll(['id', 'poId', 'poNumber', 'companyId', 'vendorId', 'promisedDate', 'plannedQty', 'status', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy']) &&
+        data.keys().hasOnly([
+          'id', 'poId', 'poNumber', 'poItemId', 'companyId', 'vendorId',
+          'promisedDate', 'plannedQty', 'status', 'remarks',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.poId) &&
+        isStr(data.poNumber, 2, 64) &&
+        isValidId(data.companyId) &&
+        isValidId(data.vendorId) &&
+        isStr(data.promisedDate, 4, 32) &&
+        data.plannedQty is number && data.plannedQty > 0 &&
+        data.status in ['Proposed', 'Confirmed', 'Revised', 'Completed'] &&
+        (!('poItemId' in data) || isStr(data.poItemId, 0, 128)) &&
+        (!('remarks' in data) || isStr(data.remarks, 0, 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDispatch(data) {
+      return data.keys().hasAll([
+          'id', 'dispatchNumber', 'poId', 'poNumber', 'poItemId', 'materialCode', 'shortText',
+          'companyId', 'plantId', 'vendorId', 'dispatchDate', 'dispatchQty', 'receivedQty',
+          'transporterName', 'dispatchStatus', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'dispatchNumber', 'poId', 'poNumber', 'poItemId', 'materialCode', 'shortText',
+          'companyId', 'plantId', 'vendorId', 'dispatchDate', 'dispatchQty', 'receivedQty',
+          'transporterName', 'vehicleNumber', 'trackingNumber', 'expectedArrivalDate',
+          'documentUrl', 'documentName', 'vendorRemarks', 'dispatchStatus',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isStr(data.dispatchNumber, 2, 64) &&
+        isValidId(data.poId) &&
+        isStr(data.poNumber, 2, 64) &&
+        isValidId(data.poItemId) &&
+        isStr(data.materialCode, 1, 64) &&
+        isStr(data.shortText, 1, 200) &&
+        isValidId(data.companyId) &&
+        isValidId(data.plantId) &&
+        isValidId(data.vendorId) &&
+        isStr(data.dispatchDate, 4, 32) &&
+        data.dispatchQty is number && data.dispatchQty > 0 &&
+        data.receivedQty is number && data.receivedQty >= 0 &&
+        data.receivedQty <= data.dispatchQty &&
+        isStr(data.transporterName, 1, 120) &&
+        data.dispatchStatus in ['Dispatched', 'In Transit', 'Arrived', 'Partially Received', 'Fully Received', 'Overdue', 'Cancelled'] &&
+        (!('vehicleNumber' in data) || isStr(data.vehicleNumber, 0, 40)) &&
+        (!('trackingNumber' in data) || isStr(data.trackingNumber, 0, 80)) &&
+        (!('expectedArrivalDate' in data) || isStr(data.expectedArrivalDate, 0, 32)) &&
+        (!('documentUrl' in data) || isStr(data.documentUrl, 0, 1000)) &&
+        (!('documentName' in data) || isStr(data.documentName, 0, 200)) &&
+        (!('vendorRemarks' in data) || isStr(data.vendorRemarks, 0, 500)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidGoodsReceipt(data) {
+      return data.keys().hasAll([
+          'id', 'receiptNumber', 'poId', 'poNumber', 'poItemId', 'dispatchId', 'dispatchNumber',
+          'companyId', 'plantId', 'vendorId', 'receiptDate', 'receivedQty', 'acceptedQty',
+          'rejectedQty', 'qualityStatus', 'isBuyerAdjustment', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'receiptNumber', 'poId', 'poNumber', 'poItemId', 'dispatchId', 'dispatchNumber',
+          'companyId', 'plantId', 'vendorId', 'receiptDate', 'receivedQty', 'acceptedQty',
+          'rejectedQty', 'qualityStatus', 'remarks', 'isBuyerAdjustment', 'adjustmentReason',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isStr(data.receiptNumber, 2, 64) &&
+        isValidId(data.poId) &&
+        isStr(data.poNumber, 2, 64) &&
+        isValidId(data.poItemId) &&
+        isValidId(data.dispatchId) &&
+        isStr(data.dispatchNumber, 2, 64) &&
+        isValidId(data.companyId) &&
+        isValidId(data.plantId) &&
+        isValidId(data.vendorId) &&
+        isStr(data.receiptDate, 4, 32) &&
+        data.receivedQty is number && data.receivedQty > 0 &&
+        data.acceptedQty is number && data.acceptedQty >= 0 &&
+        data.rejectedQty is number && data.rejectedQty >= 0 &&
+        data.qualityStatus in ['Accepted', 'Conditional', 'Rejected'] &&
+        data.isBuyerAdjustment is bool &&
+        (!('remarks' in data) || isStr(data.remarks, 0, 500)) &&
+        (!('adjustmentReason' in data) || isStr(data.adjustmentReason, 0, 300)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidInvoice(data) {
+      return data.keys().hasAll([
+          'id', 'invoiceNumber', 'invoiceDate', 'poId', 'poNumber', 'companyId', 'plantId', 'vendorId',
+          'invoiceAmount', 'taxAmount', 'totalInvoiceAmount', 'currency', 'submissionDate',
+          'verificationStatus', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'invoiceNumber', 'invoiceDate', 'poId', 'poNumber', 'dispatchId', 'dispatchNumber',
+          'companyId', 'plantId', 'vendorId', 'invoiceAmount', 'taxRate', 'taxAmount', 'totalInvoiceAmount',
+          'currency', 'taxDetails', 'fileUrl', 'fileName', 'supportingDocUrl', 'supportingDocName', 'supportingDocNotes',
+          'submissionDate', 'verificationStatus', 'buyerVerificationRemarks', 'verifiedBy', 'verifiedAt',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isStr(data.invoiceNumber, 2, 64) &&
+        isStr(data.invoiceDate, 4, 32) &&
+        isValidId(data.poId) &&
+        isStr(data.poNumber, 2, 64) &&
+        isValidId(data.companyId) &&
+        isValidId(data.plantId) &&
+        isValidId(data.vendorId) &&
+        data.invoiceAmount is number && data.invoiceAmount >= 0 &&
+        data.taxAmount is number && data.taxAmount >= 0 &&
+        data.totalInvoiceAmount is number && data.totalInvoiceAmount >= 0 &&
+        isStr(data.currency, 3, 8) &&
+        isStr(data.submissionDate, 4, 32) &&
+        data.verificationStatus in ['Pending Verification', 'Verified', 'Approved', 'Rejected', 'On Hold'] &&
+        (!('dispatchId' in data) || isStr(data.dispatchId, 0, 128)) &&
+        (!('dispatchNumber' in data) || isStr(data.dispatchNumber, 0, 64)) &&
+        (!('taxRate' in data) || (data.taxRate is number && data.taxRate >= 0 && data.taxRate <= 100)) &&
+        (!('taxDetails' in data) || isStr(data.taxDetails, 0, 300)) &&
+        (!('fileUrl' in data) || isStr(data.fileUrl, 0, 1000)) &&
+        (!('fileName' in data) || isStr(data.fileName, 0, 200)) &&
+        (!('supportingDocUrl' in data) || isStr(data.supportingDocUrl, 0, 1000)) &&
+        (!('supportingDocName' in data) || isStr(data.supportingDocName, 0, 200)) &&
+        (!('supportingDocNotes' in data) || isStr(data.supportingDocNotes, 0, 300)) &&
+        (!('buyerVerificationRemarks' in data) || isStr(data.buyerVerificationRemarks, 0, 500)) &&
+        (!('verifiedBy' in data) || isStr(data.verifiedBy, 0, 128)) &&
+        (!('verifiedAt' in data) || isStr(data.verifiedAt, 0, 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidRemark(data) {
+      return data.keys().hasAll([
+          'id', 'poId', 'poNumber', 'companyId', 'vendorId', 'senderUid', 'senderName',
+          'senderRole', 'subject', 'message', 'category', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'poId', 'poNumber', 'companyId', 'vendorId', 'senderUid', 'senderName',
+          'senderRole', 'subject', 'message', 'category', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.poId) &&
+        isStr(data.poNumber, 2, 64) &&
+        isValidId(data.companyId) &&
+        isValidId(data.vendorId) &&
+        isStr(data.senderUid, 1, 128) &&
+        isStr(data.senderName, 1, 120) &&
+        data.senderRole in ['super_admin', 'buyer', 'vendor'] &&
+        isStr(data.subject, 1, 160) &&
+        isStr(data.message, 1, 2000) &&
+        data.category in ['General', 'Delivery', 'Quality', 'Invoice', 'Amendment'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'id', 'companyId', 'targetRole', 'eventType', 'title', 'message',
+          'isRead', 'emailDispatched', 'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'vendorId', 'targetRole', 'targetUid', 'eventType',
+          'title', 'message', 'entityType', 'entityId', 'poNumber', 'isRead', 'emailDispatched',
+          'createdAt', 'updatedAt', 'createdBy', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isValidId(data.companyId) &&
+        data.targetRole in ['super_admin', 'buyer', 'vendor', 'all'] &&
+        data.eventType in [
+          'NEW_PO_ISSUED', 'PO_CONFIRMED', 'PO_REJECTED', 'AMENDMENT_REQUESTED',
+          'AMENDMENT_REVIEWED', 'DELIVERY_DATE_CHANGED', 'DISPATCH_CREATED',
+          'DISPATCH_OVERDUE', 'INVOICE_UPLOADED', 'INVOICE_VERIFIED',
+          'INVOICE_REJECTED', 'DELIVERY_COMPLETED', 'REMARK_POSTED'
+        ] &&
+        isStr(data.title, 1, 160) &&
+        isStr(data.message, 1, 600) &&
+        data.isRead is bool &&
+        data.emailDispatched is bool &&
+        (!('vendorId' in data) || isStr(data.vendorId, 0, 128)) &&
+        (!('targetUid' in data) || isStr(data.targetUid, 0, 128)) &&
+        (!('entityType' in data) || isStr(data.entityType, 0, 40)) &&
+        (!('entityId' in data) || isStr(data.entityId, 0, 128)) &&
+        (!('poNumber' in data) || isStr(data.poNumber, 0, 64)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+          'id', 'actorUid', 'actorEmail', 'actorRole', 'action', 'entityType', 'entityId', 'summary', 'createdAt', 'createdBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'vendorId', 'actorUid', 'actorEmail', 'actorRole',
+          'action', 'entityType', 'entityId', 'summary', 'details', 'createdAt', 'createdBy'
+        ]) &&
+        isValidId(data.id) &&
+        isStr(data.actorUid, 1, 128) &&
+        data.actorUid == request.auth.uid &&
+        isStr(data.actorEmail, 3, 200) &&
+        data.actorRole in ['super_admin', 'buyer', 'vendor', 'pending'] &&
+        isStr(data.action, 1, 100) &&
+        isStr(data.entityType, 1, 64) &&
+        isStr(data.entityId, 1, 128) &&
+        isStr(data.summary, 1, 400) &&
+        (!('companyId' in data) || isStr(data.companyId, 0, 128)) &&
+        (!('vendorId' in data) || isStr(data.vendorId, 0, 128)) &&
+        (!('details' in data) || isStr(data.details, 0, 1500)) &&
+        data.createdAt is timestamp &&
+        data.createdAt == request.time &&
+        isStr(data.createdBy, 1, 128) &&
+        data.createdBy == request.auth.uid;
+    }
+
+    function isValidSystemSetting(data) {
+      return data.keys().hasAll([
+          'id', 'defaultCurrency', 'requireCompletionVerification', 'allowOverDispatchAdjustment',
+          'emailNotificationsEnabled', 'overdueGraceDays', 'poNumberPrefix', 'updatedAt', 'updatedBy'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'defaultCurrency', 'defaultPaymentTerms',
+          'requireCompletionVerification', 'allowOverDispatchAdjustment',
+          'emailNotificationsEnabled', 'overdueGraceDays', 'poNumberPrefix',
+          'updatedAt', 'updatedBy'
+        ]) &&
+        isValidId(data.id) &&
+        isStr(data.defaultCurrency, 3, 8) &&
+        data.requireCompletionVerification is bool &&
+        data.allowOverDispatchAdjustment is bool &&
+        data.emailNotificationsEnabled is bool &&
+        data.overdueGraceDays is number && data.overdueGraceDays >= 0 && data.overdueGraceDays <= 90 &&
+        isStr(data.poNumberPrefix, 1, 16) &&
+        (!('companyId' in data) || isStr(data.companyId, 0, 128)) &&
+        (!('defaultPaymentTerms' in data) || isStr(data.defaultPaymentTerms, 0, 80)) &&
+        data.updatedAt is timestamp &&
+        isStr(data.updatedBy, 1, 128);
+    }
+
+    // =========================================================================
+    // COLLECTION MATCH BLOCKS
+    // =========================================================================
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isVerified() && (
+        request.auth.uid == userId ||
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId)
+      );
+      allow list: if isVerified() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId) ||
+        existing().uid == request.auth.uid
+      );
+      allow create: if isValidId(userId) && isVerified() &&
+        isValidUser(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().uid == userId &&
+        (
+          isSuperAdmin() ||
+          (
+            userId == request.auth.uid &&
+            incoming().email == request.auth.token.email &&
+            (
+              (isBootstrapAdmin() && incoming().role == 'super_admin' && incoming().status == 'active') ||
+              (
+                'inviteId' in incoming() &&
+                isValidId(incoming().inviteId) &&
+                exists(/databases/$(database)/documents/userInvites/$(incoming().inviteId)) &&
+                get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.email == request.auth.token.email &&
+                get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.status == 'pending' &&
+                incoming().role == get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.role &&
+                incoming().companyId == get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.companyId &&
+                incoming().vendorId == get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.vendorId &&
+                incoming().plantIds == get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.plantIds &&
+                incoming().permissions == get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.permissions &&
+                incoming().status == (get(/databases/$(database)/documents/userInvites/$(incoming().inviteId)).data.get('autoActivate', true) ? 'active' : 'pending')
+              ) ||
+              (
+                incoming().role == 'pending' &&
+                incoming().status == 'pending' &&
+                incoming().companyId == '' &&
+                incoming().vendorId == '' &&
+                incoming().plantIds.size() == 0 &&
+                incoming().permissions.size() == 0
+              )
+            )
+          )
+        );
+      allow update: if isValidId(userId) && isVerified() &&
+        isValidUser(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().uid == existing().uid &&
+        incoming().email == existing().email &&
+        (
+          isSuperAdmin() ||
+          (
+            request.auth.uid == userId &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'department', 'updatedAt', 'updatedBy'])
+          )
+        );
+      allow delete: if isValidId(userId) && isSuperAdmin();
+    }
+
+    match /userInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && isVerified() && (
+        isSuperAdmin() ||
+        existing().email == request.auth.token.email
+      );
+      allow list: if isVerified() && (
+        isSuperAdmin() ||
+        existing().email == request.auth.token.email
+      );
+      allow create: if isValidId(inviteId) && isSuperAdmin() &&
+        isValidUserInvite(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == inviteId;
+      allow update: if isValidId(inviteId) && isVerified() &&
+        isValidUserInvite(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        (
+          isSuperAdmin() ||
+          (
+            existing().email == request.auth.token.email &&
+            existing().status == 'pending' &&
+            incoming().status == 'claimed' &&
+            incoming().claimedBy == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'claimedBy', 'updatedAt', 'updatedBy'])
+          )
+        );
+      allow delete: if isValidId(inviteId) && isSuperAdmin();
+    }
+
+    match /companies/{companyId} {
+      allow get: if isValidId(companyId) && isActiveUser() && (
+        isSuperAdmin() || caller().companyId == companyId
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() || existing().id == caller().companyId
+      );
+      allow create: if isValidId(companyId) && isSuperAdmin() &&
+        isValidCompany(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == companyId;
+      allow update: if isValidId(companyId) && isSuperAdmin() &&
+        isValidCompany(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id;
+      allow delete: if isValidId(companyId) && isSuperAdmin();
+    }
+
+    match /vendors/{vendorId} {
+      allow get: if isValidId(vendorId) && (
+        buyerCompanyMatch(existing().companyId) ||
+        vendorMatch(existing().companyId, existing().id)
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().id == caller().vendorId)
+      );
+      allow create: if isValidId(vendorId) && isBuyerOrAdmin() &&
+        isValidVendor(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == vendorId &&
+        buyerCompanyMatch(incoming().companyId) &&
+        exists(/databases/$(database)/documents/companies/$(incoming().companyId));
+      allow update: if isValidId(vendorId) &&
+        isValidVendor(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().companyId == existing().companyId &&
+        (
+          buyerCompanyMatch(existing().companyId) ||
+          (
+            vendorMatch(existing().companyId, existing().id) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'supplyingPlant', 'phone', 'contactPerson', 'address', 'city', 'country', 'updatedAt', 'updatedBy'
+            ])
+          )
+        );
+      allow delete: if isValidId(vendorId) && isSuperAdmin();
+    }
+
+    match /plants/{plantId} {
+      allow get: if isValidId(plantId) && (
+        buyerCompanyMatch(existing().companyId) ||
+        (isVendor() && existing().companyId == caller().companyId)
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        ((isBuyer() || isVendor()) && existing().companyId == caller().companyId)
+      );
+      allow create: if isValidId(plantId) && isBuyerOrAdmin() &&
+        isValidPlant(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == plantId &&
+        buyerCompanyMatch(incoming().companyId) &&
+        exists(/databases/$(database)/documents/companies/$(incoming().companyId));
+      allow update: if isValidId(plantId) && buyerCompanyMatch(existing().companyId) &&
+        isValidPlant(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().companyId == existing().companyId;
+      allow delete: if isValidId(plantId) && isSuperAdmin();
+    }
+
+    match /materials/{materialId} {
+      allow get: if isValidId(materialId) && (
+        buyerCompanyMatch(existing().companyId) ||
+        (isVendor() && existing().companyId == caller().companyId)
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        ((isBuyer() || isVendor()) && existing().companyId == caller().companyId)
+      );
+      allow create: if isValidId(materialId) && isBuyerOrAdmin() &&
+        isValidMaterial(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == materialId &&
+        buyerCompanyMatch(incoming().companyId) &&
+        exists(/databases/$(database)/documents/companies/$(incoming().companyId));
+      allow update: if isValidId(materialId) && buyerCompanyMatch(existing().companyId) &&
+        isValidMaterial(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().companyId == existing().companyId;
+      allow delete: if isValidId(materialId) && isSuperAdmin();
+    }
+
+    match /purchaseOrders/{poId} {
+      allow get: if isValidId(poId) && (
+        buyerPlantMatch(existing().companyId, existing().plantId) ||
+        (vendorMatch(existing().companyId, existing().vendorId) && existing().poStatus != 'Draft')
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId && (caller().plantIds.size() == 0 || existing().plantId in caller().plantIds)) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId && existing().poStatus != 'Draft')
+      );
+      allow create: if isValidId(poId) && isBuyerOrAdmin() &&
+        isValidPurchaseOrder(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == poId &&
+        buyerPlantMatch(incoming().companyId, incoming().plantId) &&
+        exists(/databases/$(database)/documents/companies/$(incoming().companyId)) &&
+        exists(/databases/$(database)/documents/plants/$(incoming().plantId)) &&
+        exists(/databases/$(database)/documents/vendors/$(incoming().vendorId));
+      allow update: if isValidId(poId) &&
+        isValidPurchaseOrder(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().companyId == existing().companyId &&
+        (existing().poStatus == 'Draft' || incoming().poNumber == existing().poNumber) &&
+        (
+          isSuperAdmin() ||
+          (
+            buyerPlantMatch(existing().companyId, existing().plantId) &&
+            (incoming().poStatus != 'Completed' || (incoming().totalReceivedQty >= incoming().totalOrderedQty && incoming().completionVerified == true))
+          ) ||
+          (
+            vendorMatch(existing().companyId, existing().vendorId) &&
+            existing().poStatus != 'Draft' &&
+            existing().poStatus != 'Cancelled' &&
+            existing().poStatus != 'Completed' &&
+            (
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['vendorConfirmationStatus', 'poStatus', 'updatedAt', 'updatedBy']) &&
+                incoming().poStatus in ['Issued', 'Confirmed', 'In Progress']
+              ) ||
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['totalDispatchedQty', 'deliveryStatus', 'poStatus', 'updatedAt', 'updatedBy']) &&
+                incoming().totalDispatchedQty >= existing().totalDispatchedQty &&
+                incoming().totalDispatchedQty <= incoming().totalOrderedQty &&
+                incoming().poStatus in ['Confirmed', 'In Progress'] &&
+                (
+                  incoming().deliveryStatus in ['Not dispatched', 'Partially dispatched', 'Fully dispatched', 'In transit'] ||
+                  (existing().totalReceivedQty > 0 && incoming().deliveryStatus == 'Partially received')
+                )
+              )
+            )
+          )
+        );
+      allow delete: if isValidId(poId) && isSuperAdmin();
+    }
+
+    match /poItems/{itemId} {
+      allow get: if isValidId(itemId) && (
+        buyerPlantMatch(existing().companyId, existing().plantId) ||
+        (
+          vendorMatch(existing().companyId, existing().vendorId) &&
+          get(/databases/$(database)/documents/purchaseOrders/$(existing().poId)).data.poStatus != 'Draft'
+        )
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId && (caller().plantIds.size() == 0 || existing().plantId in caller().plantIds)) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId)
+      );
+      allow create: if isValidId(itemId) && isBuyerOrAdmin() &&
+        isValidPoItem(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == itemId &&
+        buyerPlantMatch(incoming().companyId, incoming().plantId) &&
+        existsAfter(/databases/$(database)/documents/purchaseOrders/$(incoming().poId));
+      allow update: if isValidId(itemId) &&
+        isValidPoItem(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().poId == existing().poId &&
+        incoming().companyId == existing().companyId &&
+        (
+          isSuperAdmin() ||
+          (
+            buyerPlantMatch(existing().companyId, existing().plantId) &&
+            (existing().dispatchedQty == 0 || incoming().vendorId == existing().vendorId)
+          ) ||
+          (
+            vendorMatch(existing().companyId, existing().vendorId) &&
+            incoming().vendorId == existing().vendorId &&
+            get(/databases/$(database)/documents/purchaseOrders/$(existing().poId)).data.poStatus != 'Draft' &&
+            get(/databases/$(database)/documents/purchaseOrders/$(existing().poId)).data.poStatus != 'Cancelled' &&
+            get(/databases/$(database)/documents/purchaseOrders/$(existing().poId)).data.poStatus != 'Completed' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'dispatchedQty', 'pendingDispatchQty', 'pendingReceiptQty', 'deliveryStatus', 'updatedAt', 'updatedBy'
+            ]) &&
+            incoming().dispatchedQty >= existing().dispatchedQty &&
+            incoming().dispatchedQty <= existing().orderedQty + existing().buyerAdjustmentQty &&
+            (
+              (incoming().dispatchedQty >= incoming().orderedQty && incoming().pendingDispatchQty == 0) ||
+              incoming().pendingDispatchQty == incoming().orderedQty - incoming().dispatchedQty
+            ) &&
+            incoming().pendingReceiptQty == incoming().dispatchedQty - incoming().receivedQty
+          )
+        );
+      allow delete: if isValidId(itemId) && (
+        isSuperAdmin() ||
+        (
+          buyerPlantMatch(existing().companyId, existing().plantId) &&
+          existing().dispatchedQty == 0 &&
+          get(/databases/$(database)/documents/purchaseOrders/$(existing().poId)).data.totalDispatchedQty == 0
+        )
+      );
+    }
+
+    match /poConfirmations/{confirmationId} {
+      allow get: if isValidId(confirmationId) && canReadVendorScopedRecord(existing().companyId, existing().vendorId);
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId)
+      );
+      allow create: if isValidId(confirmationId) && isActiveUser() &&
+        isValidPoConfirmation(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == confirmationId &&
+        incoming().actorUid == request.auth.uid &&
+        canReadVendorScopedRecord(incoming().companyId, incoming().vendorId) &&
+        exists(/databases/$(database)/documents/purchaseOrders/$(incoming().poId));
+      allow update: if isValidId(confirmationId) && isSuperAdmin() &&
+        isValidPoConfirmation(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing());
+      allow delete: if isValidId(confirmationId) && isSuperAdmin();
+    }
+
+    match /amendmentRequests/{amendmentId} {
+      allow get: if isValidId(amendmentId) && canReadVendorScopedRecord(existing().companyId, existing().vendorId);
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId)
+      );
+      allow create: if isValidId(amendmentId) && isActiveUser() &&
+        isValidAmendmentRequest(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == amendmentId &&
+        incoming().status == 'Pending' &&
+        (isSuperAdmin() || vendorMatch(incoming().companyId, incoming().vendorId)) &&
+        exists(/databases/$(database)/documents/purchaseOrders/$(incoming().poId));
+      allow update: if isValidId(amendmentId) &&
+        isValidAmendmentRequest(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().poId == existing().poId &&
+        incoming().companyId == existing().companyId &&
+        incoming().vendorId == existing().vendorId &&
+        buyerCompanyMatch(existing().companyId) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'buyerDecisionRemarks', 'reviewedBy', 'reviewedAt', 'updatedAt', 'updatedBy'
+        ]);
+      allow delete: if isValidId(amendmentId) && isSuperAdmin();
+    }
+
+    match /deliverySchedules/{scheduleId} {
+      allow get: if isValidId(scheduleId) && canReadVendorScopedRecord(existing().companyId, existing().vendorId);
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId)
+      );
+      allow create: if isValidId(scheduleId) && isActiveUser() &&
+        isValidDeliverySchedule(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == scheduleId &&
+        canReadVendorScopedRecord(incoming().companyId, incoming().vendorId) &&
+        exists(/databases/$(database)/documents/purchaseOrders/$(incoming().poId));
+      allow update: if isValidId(scheduleId) &&
+        isValidDeliverySchedule(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().poId == existing().poId &&
+        incoming().companyId == existing().companyId &&
+        incoming().vendorId == existing().vendorId &&
+        (
+          buyerCompanyMatch(existing().companyId) ||
+          (
+            vendorMatch(existing().companyId, existing().vendorId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['promisedDate', 'plannedQty', 'status', 'remarks', 'updatedAt', 'updatedBy'])
+          )
+        );
+      allow delete: if isValidId(scheduleId) && isSuperAdmin();
+    }
+
+    match /dispatches/{dispatchId} {
+      allow get: if isValidId(dispatchId) && (
+        buyerPlantMatch(existing().companyId, existing().plantId) ||
+        vendorMatch(existing().companyId, existing().vendorId)
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId && (caller().plantIds.size() == 0 || existing().plantId in caller().plantIds)) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId)
+      );
+      allow create: if isValidId(dispatchId) && isActiveUser() &&
+        isValidDispatch(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == dispatchId &&
+        incoming().receivedQty == 0 &&
+        (isSuperAdmin() || vendorMatch(incoming().companyId, incoming().vendorId) || buyerPlantMatch(incoming().companyId, incoming().plantId)) &&
+        exists(/databases/$(database)/documents/purchaseOrders/$(incoming().poId)) &&
+        exists(/databases/$(database)/documents/poItems/$(incoming().poItemId));
+      allow update: if isValidId(dispatchId) &&
+        isValidDispatch(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().poId == existing().poId &&
+        incoming().poItemId == existing().poItemId &&
+        incoming().companyId == existing().companyId &&
+        incoming().vendorId == existing().vendorId &&
+        (
+          buyerPlantMatch(existing().companyId, existing().plantId) ||
+          (
+            vendorMatch(existing().companyId, existing().vendorId) &&
+            existing().dispatchStatus != 'Fully Received' &&
+            existing().dispatchStatus != 'Cancelled' &&
+            incoming().receivedQty == existing().receivedQty &&
+            incoming().dispatchQty == existing().dispatchQty &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'transporterName', 'vehicleNumber', 'trackingNumber', 'expectedArrivalDate',
+              'documentUrl', 'documentName', 'vendorRemarks', 'dispatchStatus', 'updatedAt', 'updatedBy'
+            ])
+          )
+        );
+      allow delete: if isValidId(dispatchId) && isSuperAdmin();
+    }
+
+    match /goodsReceipts/{receiptId} {
+      allow get: if isValidId(receiptId) && (
+        buyerPlantMatch(existing().companyId, existing().plantId) ||
+        vendorMatch(existing().companyId, existing().vendorId)
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId && (caller().plantIds.size() == 0 || existing().plantId in caller().plantIds)) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId)
+      );
+      allow create: if isValidId(receiptId) && isBuyerOrAdmin() &&
+        isValidGoodsReceipt(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == receiptId &&
+        buyerPlantMatch(incoming().companyId, incoming().plantId) &&
+        exists(/databases/$(database)/documents/dispatches/$(incoming().dispatchId)) &&
+        exists(/databases/$(database)/documents/poItems/$(incoming().poItemId));
+      allow update: if isValidId(receiptId) && isSuperAdmin() &&
+        isValidGoodsReceipt(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing());
+      allow delete: if isValidId(receiptId) && isSuperAdmin();
+    }
+
+    match /invoices/{invoiceId} {
+      allow get: if isValidId(invoiceId) && (
+        buyerPlantMatch(existing().companyId, existing().plantId) ||
+        vendorMatch(existing().companyId, existing().vendorId)
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId && (caller().plantIds.size() == 0 || existing().plantId in caller().plantIds)) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId)
+      );
+      allow create: if isValidId(invoiceId) && isActiveUser() &&
+        isValidInvoice(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == invoiceId &&
+        incoming().verificationStatus == 'Pending Verification' &&
+        (isSuperAdmin() || vendorMatch(incoming().companyId, incoming().vendorId) || buyerPlantMatch(incoming().companyId, incoming().plantId)) &&
+        exists(/databases/$(database)/documents/purchaseOrders/$(incoming().poId));
+      allow update: if isValidId(invoiceId) &&
+        isValidInvoice(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().id == existing().id &&
+        incoming().poId == existing().poId &&
+        incoming().companyId == existing().companyId &&
+        incoming().vendorId == existing().vendorId &&
+        (
+          (
+            buyerPlantMatch(existing().companyId, existing().plantId) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'verificationStatus', 'buyerVerificationRemarks', 'verifiedBy', 'verifiedAt', 'updatedAt', 'updatedBy'
+            ])
+          ) ||
+          (
+            vendorMatch(existing().companyId, existing().vendorId) &&
+            existing().verificationStatus != 'Verified' &&
+            existing().verificationStatus != 'Approved' &&
+            incoming().verificationStatus == 'Pending Verification' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'fileUrl', 'fileName', 'supportingDocUrl', 'supportingDocName', 'supportingDocNotes',
+              'taxDetails', 'updatedAt', 'updatedBy'
+            ])
+          )
+        );
+      allow delete: if isValidId(invoiceId) && isSuperAdmin();
+    }
+
+    match /remarks/{remarkId} {
+      allow get: if isValidId(remarkId) && canReadVendorScopedRecord(existing().companyId, existing().vendorId);
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId)
+      );
+      allow create: if isValidId(remarkId) && isActiveUser() &&
+        isValidRemark(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == remarkId &&
+        incoming().senderUid == request.auth.uid &&
+        incoming().senderRole == caller().role &&
+        canReadVendorScopedRecord(incoming().companyId, incoming().vendorId) &&
+        exists(/databases/$(database)/documents/purchaseOrders/$(incoming().poId));
+      allow update: if false;
+      allow delete: if isValidId(remarkId) && isSuperAdmin();
+    }
+
+    match /notifications/{notificationId} {
+      allow get: if isValidId(notificationId) && isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId && existing().targetRole in ['buyer', 'all']) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId && existing().targetRole in ['vendor', 'all'])
+      );
+      allow list: if isActiveUser() && (
+        isSuperAdmin() ||
+        (isBuyer() && existing().companyId == caller().companyId && existing().targetRole in ['buyer', 'all']) ||
+        (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId && existing().targetRole in ['vendor', 'all'])
+      );
+      allow create: if isValidId(notificationId) && isActiveUser() &&
+        isValidNotification(incoming()) &&
+        hasAuditTimestampsOnCreate(incoming()) &&
+        incoming().id == notificationId &&
+        (
+          isSuperAdmin() ||
+          (isBuyer() && incoming().companyId == caller().companyId) ||
+          (isVendor() && incoming().companyId == caller().companyId && incoming().vendorId == caller().vendorId)
+        );
+      allow update: if isValidId(notificationId) && isActiveUser() &&
+        isValidNotification(incoming()) &&
+        hasAuditTimestampsOnUpdate(incoming(), existing()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'emailDispatched', 'updatedAt', 'updatedBy']) &&
+        (
+          isSuperAdmin() ||
+          (isBuyer() && existing().companyId == caller().companyId && existing().targetRole in ['buyer', 'all']) ||
+          (isVendor() && existing().companyId == caller().companyId && existing().vendorId == caller().vendorId && existing().targetRole in ['vendor', 'all'])
+        );
+      allow delete: if isValidId(notificationId) && isSuperAdmin();
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isSuperAdmin();
+      allow list: if isSuperAdmin();
+      allow create: if isValidId(logId) && isVerified() && isValidAuditLog(incoming()) && incoming().id == logId;
+      allow update, delete: if false;
+    }
+
+    match /systemSettings/{settingId} {
+      allow get: if isValidId(settingId) && isActiveUser();
+      allow list: if isActiveUser() && (
+        isSuperAdmin() || existing().companyId == caller().companyId || existing().id == 'global'
+      );
+      allow create: if isValidId(settingId) && isSuperAdmin() &&
+        isValidSystemSetting(incoming()) &&
+        incoming().id == settingId &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+      allow update: if isValidId(settingId) && isSuperAdmin() &&
+        isValidSystemSetting(incoming()) &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time &&
+        incoming().updatedBy == request.auth.uid;
+      allow delete: if false;
+    }
+  }
+}
